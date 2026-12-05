@@ -1,6 +1,7 @@
 import React,{useState,useEffect,useRef} from 'react';
 import {createRoot} from 'react-dom/client';
 import './style.css';
+import { Login } from './auth.js';
 const h=React.createElement;
 const el=(tag,props,...children)=>h(tag,props,...children.flat(Infinity).filter(x=>x!==null&&x!==undefined&&x!==false));
 const d=(className,...children)=>el('div',{className},...children);
@@ -570,7 +571,10 @@ function Exports({ selected, nav }) {
 function Traces({selected,nav}){const traces=useLoad('/traces',2000);const [id,setId]=useState(selected||'');const all=traces.data||[];useEffect(()=>{if(selected)setId(selected);else if(!id&&all.length)setId(all[0].id)},[selected,all.length]);if (!all.length) return panel(null, null, screenStatus(traces, 'Loading executions…') ||
   workspaceEmpty('◷', 'No executions to inspect', 'Open a customer conversation and send an order to record its processing steps.',
     customerChatLink(), btn('Refresh trace', traces.refresh, 'ghost')));
-const t=all.find(x=>x.id===id);const steps=t?.steps||[],calls=steps.reduce((s,x)=>s+(x.api_calls||0),0),usage=steps.filter(x=>x.usage&&typeof x.usage==='object'),sum=k=>usage.length?usage.reduce((s,x)=>s+(x.usage[k]||0),0):null;return d('page-grid',d('toolbar',select(id,setId,[{value:'',label:'Select execution trace'},...all.map(x=>({value:x.id,label:dt(x.created_at)+' · '+short(x.message_id)+' · '+x.elapsed+' ms'}))]),btn('Refresh trace',traces.refresh,'primary')),d('stats',stat('Cloud API calls',t?calls:'—','Observed provider requests','◈'),stat('Input / output tokens',usage.length?`${sum('prompt_tokens')} / ${sum('completion_tokens')}`:'Unavailable','Provider-reported usage only','▤'),stat('Processing latency',t?t.elapsed+' ms':'—','Wall clock','◷','green'),stat('Estimated API cost','Unavailable','No configured rate card','Rs','amber')),d('main-aside',panel('Execution pipeline','Real dependency steps and recorded evidence',steps.length?steps.map((s,i)=>d('trace-step '+(s.status==='error'?'trace-error':''),d('step-num',String(i+1).padStart(2,'0')),d('',el('b',{},s.stage),el('p',{},[s.provider,s.model,s.route,s.reason,s.error].filter(Boolean).join(' · ')||'Local processing'),s.duration_ms!=null&&txt(s.duration_ms+' ms','muted')),badge(s.status))):empty('No executions recorded. Send a customer message.')),d('page-grid',panel('Structured extraction','Validated order data',t?.extraction ? el('pre',{className:'json-view'},JSON.stringify(t.extraction,null,2)) : empty('This execution produced no structured order.')),panel('Evidence & runtime','Risk flags and provider details',t?.flags?.length?t.flags.map(badge):txt('No recorded risk flags','muted'),steps.some(x=>x.provider) && el('pre',{},JSON.stringify(steps.filter(x=>x.provider),null,2))))));}
+const t=all.find(x=>x.id===id);const steps=t?.steps||[],calls=steps.reduce((s,x)=>s+(x.api_calls||0),0);
+const outputCounts=steps.map(step=>step.usage?.completion_tokens).filter(count=>Number.isInteger(count)&&count>=0);
+const outputTokens=outputCounts.length?outputCounts.reduce((total,count)=>total+count,0):'Unavailable';
+return d('page-grid',d('toolbar',select(id,setId,[{value:'',label:'Select execution trace'},...all.map(x=>({value:x.id,label:dt(x.created_at)+' · '+short(x.message_id)+' · '+x.elapsed+' ms'}))]),btn('Refresh trace',traces.refresh,'primary')),d('stats',stat('Cloud API calls',t?calls:'—','Observed provider requests','◈'),stat('Output tokens',outputTokens,'Reported by AI providers','▤'),stat('Processing latency',t?t.elapsed+' ms':'—','Wall clock','◷','green'),stat('Estimated API cost','Unavailable','No configured rate card','Rs','amber')),d('main-aside',panel('Execution pipeline','Real dependency steps and recorded evidence',steps.length?steps.map((s,i)=>d('trace-step '+(s.status==='error'?'trace-error':''),d('step-num',String(i+1).padStart(2,'0')),d('',el('b',{},s.stage),el('p',{},[s.provider,s.model,s.route,s.reason,s.error].filter(Boolean).join(' · ')||'Local processing'),s.duration_ms!=null&&txt(s.duration_ms+' ms','muted')),badge(s.status))):empty('No executions recorded. Send a customer message.')),d('page-grid',panel('Structured extraction','Validated order data',t?.extraction ? el('pre',{className:'json-view'},JSON.stringify(t.extraction,null,2)) : empty('This execution produced no structured order.')),panel('Evidence & runtime','Risk flags and provider details',t?.flags?.length?t.flags.map(badge):txt('No recorded risk flags','muted'),steps.some(x=>x.provider) && el('pre',{},JSON.stringify(steps.filter(x=>x.provider),null,2))))));}
 function Handwriting({selected,nav}){const traces=useLoad('/traces',2000);const [mid,setMid]=useState(selected||''),[value,setValue]=useState(''),[pref,setPref]=useState(''),[question,setQuestion]=useState('');const ms=useLoad(mid?'/chat/messages/'+mid+'/status':null,2500);const t=(traces.data||[]).find(x=>x.message_id===mid),m=ms.data;useEffect(()=>{if(selected)setMid(selected)},[selected]);useEffect(()=>{if(t?.extraction)setValue(JSON.stringify(t.extraction,null,2));else setValue(JSON.stringify({intent:'create_order',language:'mixed',items:[]},null,2))},[t?.id]);
 if (!m) return panel(null, null,
   mid && screenStatus(ms, 'Loading the selected message…'),
@@ -611,7 +615,7 @@ function WhatsApp() {
   const batch = useLoad(activeBatch ? '/whatsapp/batches/' + activeBatch : null, 1800);
   const connectionStatus = connection.error ? 'offline' : connection.data?.state || 'loading';
 
-  function edit(set, value) {
+  function editRecipients(set, value) {
     set(value);
     setPreview(null);
     batchKey.current = '';
@@ -640,6 +644,7 @@ function WhatsApp() {
   }
 
   function startBatch() {
+    if (sendBlocker) return;
     return perform(async () => {
       batchKey.current ||= uid();
       const form = batchForm();
@@ -655,6 +660,13 @@ function WhatsApp() {
 
   const recipients = batch.data?.recipients || [];
   const ready = preview?.recipients.filter(row => !row.reason).length || 0;
+  const hasRecipients = Boolean(numbers.trim() || file);
+  const sendBlocker = !hasRecipients ? 'Paste phone numbers or attach a recipient file.'
+    : !preview ? 'Click Preview recipients to enable Start batch.'
+    : !ready ? 'The preview found no eligible recipients. Check the listed reasons before sending.'
+    : !message.trim() ? 'Enter the message you want to send.'
+    : connectionStatus !== 'connected' ? 'Connect WhatsApp before starting the batch.'
+    : '';
   const sendCount = recipients.filter(row => ['sent', 'delivered', 'read'].includes(row.status)).length;
   const skippedCount = recipients.filter(row => row.status === 'skipped').length;
   const reviewCount = recipients.filter(row => ['failed', 'unknown'].includes(row.status)).length;
@@ -692,21 +704,26 @@ function WhatsApp() {
       el('fieldset', { className: 'whatsapp-fields', disabled: busy },
         el('label', { className: 'field' }, 'Phone numbers', el('textarea', {
           rows: 4, maxLength: 30000, value: numbers, placeholder: 'One number per line',
-          onChange: event => edit(setNumbers, event.target.value),
+          onChange: event => editRecipients(setNumbers, event.target.value),
         })),
         el('label', { className: 'field' }, 'Or upload CSV or Excel',
           el('input', { type: 'file', accept: '.csv,.xlsx',
-            onChange: event => edit(setFile, event.target.files[0] || null) })),
+            onChange: event => editRecipients(setFile, event.target.files[0] || null) })),
         el('label', { className: 'field' }, 'Message', el('textarea', {
           rows: 4, maxLength: 3500, value: message, placeholder: 'Write the WhatsApp message',
-          onChange: event => edit(setMessage, event.target.value),
+          onChange: event => {
+            setMessage(event.target.value);
+            batchKey.current = '';
+          },
         })),
         el('label', { className: 'whatsapp-consent' },
-          el('input', { type: 'checkbox', checked: consent, onChange: event => edit(setConsent, event.target.checked) }),
+          el('input', { type: 'checkbox', checked: consent, onChange: event => editRecipients(setConsent, event.target.checked) }),
           txt('I confirm the recipients on this list gave permission to receive this type of WhatsApp message.')),
+        hasRecipients && el('p', { className: 'whatsapp-batch-guidance', role: 'status' },
+          sendBlocker || 'Recipient preview complete. Start batch is ready.'),
         d('toolbar',
-          btn('Preview recipients', review, 'ghost', !numbers.trim() && !file),
-          btn('Start batch', startBatch, 'primary', !message.trim() || !ready || connectionStatus !== 'connected'))),
+          btn('Preview recipients', review, preview ? 'ghost' : 'primary', !hasRecipients),
+          btn('Start batch', startBatch, preview ? 'primary' : 'ghost', Boolean(sendBlocker)))),
       preview && d('page-grid',
         d('alert green', `${ready} ready for WhatsApp lookup. ${preview.duplicates} ${preview.duplicates === 1 ? 'duplicate' : 'duplicates'} removed.`),
         table(['Phone', 'Status'], preview.recipients.map(row =>
@@ -728,67 +745,6 @@ function WhatsApp() {
 }
 
 const PAGES=[['overview','▦','Overview','Operations overview','Monitor orders, revenue and risk in real time.'],['whatsapp','◉','WhatsApp','WhatsApp','Connect a shop account and send messages to customer lists.'],['inbox','▤','Smart inbox','Smart inbox','WhatsApp-style conversations / Multimodal order understanding'],['orders','▣','Orders','Order revision','Track order versions, inventory movements and fulfilment.'],['decisions','◇','Decision center','Decision center','Human-in-the-loop decisions / Review before committing changes'],['inventory','▥','Inventory','Inventory & catalog','Manage live availability, daily prices, aliases and bulk rules.'],['customers','♙','Customers & credit','Customers & credit','Purchase history, preferences and outstanding balances.'],['exports','▧','Invoices & exports','Invoices & exports','Bilingual invoices, in-app confirmations and business exports.'],['traces','⌁','Intelligence trace','Intelligence trace','Inspect actual processing steps, evidence and model usage.'],['handwriting','▨','Handwriting review','Handwritten list review','Review unclear text and correct extracted order details.'],['packed','▣','Packed-order control','Packed-order control','Safe order changes / Explicit owner approval']];
-function Login({ onLogin, health, initialMode }) {
-  const [mode, setMode] = useState(initialMode);
-  const [user, setUser] = useState('owner');
-  const [password, setPassword] = useState('');
-  const [phone, setPhone] = useState('');
-  const [name, setName] = useState('');
-  const [busy, setBusy] = useState(false);
-  const owner = mode === 'owner';
-  const customerDisabled = health.data?.demo_mode === false;
-  useEffect(() => { setMode(initialMode); }, [initialMode]);
-  async function submit(event) {
-    event.preventDefault();
-    if (busy || (!owner && customerDisabled)) return;
-    setBusy(true);
-    try {
-      const result = await api(owner ? '/auth/owner/login' : '/auth/customer/session', {
-        method: 'POST',
-        body: owner ? { username: user.trim(), password } : { phone: phone.trim(), name: name.trim() },
-      });
-      onLogin(result);
-    } catch (error) {
-      notify(error.message, true);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return d('login-shell',
-    d('login-brand', d('brand-mark', 'K'), el('h1', {}, 'KiryanaOS'),
-      d('login-hero', el('h2', {}, 'Shop operations and customer orders'),
-        el('p', {}, 'Manage inventory, orders, and customer credit from the owner dashboard.'))),
-    d('login-main', el('form', { className: 'login-form', onSubmit: submit },
-      el('h2', {}, owner ? 'Owner sign in' : 'Customer chat'),
-      d('tabs', ...['owner', 'customer'].map(value => el('button', {
-        className: 'btn tab ' + (mode === value ? 'active' : ''), key: value, type: 'button',
-        'aria-pressed': mode === value, disabled: busy, onClick: () => setMode(value),
-      }, value === 'owner' ? 'Store owner' : 'Customer chat'))),
-      health.error && d('alert red', 'Backend unavailable. Retrying the connection…'),
-      owner ? [
-        el('label', { className: 'field', key: 'username' }, 'Username', el('input', {
-          autoComplete: 'username', required: true, maxLength: 100, value: user,
-          onChange: event => setUser(event.target.value),
-        })),
-        el('label', { className: 'field', key: 'password' }, 'Password', el('input', {
-          autoComplete: 'current-password', type: 'password', required: true, value: password,
-          onChange: event => setPassword(event.target.value),
-        })),
-      ] : [
-        el('label', { className: 'field', key: 'phone' }, 'Mobile number', el('input', {
-          type: 'tel', autoComplete: 'tel', placeholder: '03xxxxxxxxx', required: true,
-          value: phone, onChange: event => setPhone(event.target.value),
-        })),
-        el('label', { className: 'field', key: 'name' }, 'Name (new customer)', el('input', {
-          autoComplete: 'name', maxLength: 100, value: name, onChange: event => setName(event.target.value),
-        })),
-        d('alert amber', customerDisabled ? 'Customer demo sign-in is disabled.' : 'Use a practice phone number in the customer demo.'),
-      ],
-      el('button', { className: 'btn primary wide', type: 'submit', disabled: busy || (!owner && customerDisabled) },
-        busy ? 'Signing in…' : 'Continue'))));
-}
-
 const views = {
   overview: Overview, whatsapp: WhatsApp, inbox: Inbox, orders: Orders, decisions: Decisions,
   inventory: Inventory, customers: Customers, exports: Exports, traces: Traces,
@@ -865,7 +821,8 @@ function App() {
 
   let content;
   if (!session) {
-    content = el(Login, { onLogin: login, health, initialMode: route === 'chat' ? 'customer' : 'owner' });
+    const mode = route === 'register' ? 'register' : route === 'chat' ? 'customer' : 'owner';
+    content = el(Login, { key: mode, mode, shop: health.data?.shop || 'Khan General Store', health, api, onLogin: login });
   } else if (session.role === 'customer') {
     content = d('customer-shell',
       el('header', { className: 'customer-top' }, d('brand-mark', 'K'), el('b', {}, 'KiryanaOS'),

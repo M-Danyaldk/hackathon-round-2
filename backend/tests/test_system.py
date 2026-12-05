@@ -207,6 +207,53 @@ def test_repeat_order_when_stock_is_gone(env):
     _,state=send(env,'yes')
     assert state['question']['kind']=='stock'
 
+def test_equivalent_pending_quantity_preserves_quote(env):
+    client,owner,customer,_=env
+    send(env,'1 kg sugar')
+    _,original=send(env,'cash')
+
+    reply,current=send(env,'1000 g cheeni')
+    assert current==original
+    assert 'Possible duplicate' in reply and original['question']['text'] in reply
+    assert 'DUPLICATE_ORDER' in client.get('/api/v1/traces',headers=owner).json()[0]['flags']
+    assert not client.get('/api/v1/orders',headers=customer).json()
+    with tx() as c:
+        assert one(c,"SELECT stock FROM products WHERE sku='SUG-01'")['stock']==120000
+
+    _,changed=send(env,'1000 g sugar on credit')
+    assert changed['question']['id']!=original['question']['id']
+    assert changed['quote']['payment']=='credit'
+
+@pytest.mark.parametrize(('text','code'),[
+    ('Kal wale anday kharab niklay thay','COMPLAINT'),
+    ('You charged the wrong price for sugar','PRICE_DISPUTE'),
+])
+def test_non_order_review_preserves_pending_checkout(env,text,code):
+    client,owner,customer,cid=env
+    send(env,'1 kg sugar')
+    _,original=send(env,'cash')
+
+    reply,current=send(env,text)
+    assert current==original
+    assert original['question']['text'] in reply
+    assert not client.get('/api/v1/orders',headers=customer).json()
+    decision=client.get('/api/v1/decisions',headers=owner).json()[0]
+    assert decision['code']==code
+
+    resolved=client.post('/api/v1/decisions/'+decision['id']+'/resolve',headers=owner,json={'action':'prepayment'})
+    assert resolved.status_code==200,resolved.text
+    path=f'/api/v1/chat/conversations/{cid}/messages'
+    assert client.get(path,headers=customer).json()['state']==original
+    assert not client.get('/api/v1/orders',headers=customer).json()
+
+    response=client.post(path,headers=customer,data={
+        'client_id':'confirm-preserved-order','text':'yes','question_id':original['question']['id']})
+    assert response.status_code==200,response.text
+    orders=client.get('/api/v1/orders',headers=customer).json()
+    assert len(orders)==1 and orders[0]['payment']=='cash'
+    with tx() as c:
+        assert one(c,"SELECT stock FROM products WHERE sku='SUG-01'")['stock']==119000
+
 def test_broken_rice_is_a_product(env):
     client,owner,_,_=env
     item={'sku':'BROKEN-RICE','name':'Broken Rice','unit':'kg','price':200,'stock':5}
@@ -215,6 +262,96 @@ def test_broken_rice_is_a_product(env):
     assert state['question']['kind']=='payment'
     send(env,'my broken rice arrived broken')
     assert client.get('/api/v1/decisions',headers=owner).json()[0]['code']=='COMPLAINT'
+
+def test_empty_catalog_gives_actionable_reply_without_opening_checkout(env):
+    client,owner,customer,_=env
+    with tx(True) as c:
+        c.execute('DELETE FROM history')
+        c.execute('DELETE FROM stock_movements')
+        c.execute('DELETE FROM products')
+    for text in ('2 kg RICE-02','2 kg Sella Rice (RICE-02).','I want to place a new order for 2 kg Sella Rice.'):
+        reply,draft=send(env,text)
+        assert 'shop has not added its catalog' in reply
+        assert not draft.get('question') and not draft.get('quote')
+        assert 'CATALOG_EMPTY' in client.get('/api/v1/traces',headers=owner).json()[0]['flags']
+    assert not client.get('/api/v1/orders',headers=customer).json()
+
+@pytest.mark.parametrize('correction',['2 kg Sella Rice (RICE-02).','2 kg RICE-02'])
+def test_rice_correction_keeps_other_draft_items(env,correction):
+    _,draft=send(env,'2 kg chawal, 1 kg sugar')
+    assert draft['question']['kind']=='product'
+    _,draft=send(env,correction)
+    assert draft['question']['kind']=='payment'
+    assert {line['sku']:line['qty'] for line in draft['lines']}=={'RICE-02':2000,'SUG-01':1000}
+
+def test_photo_order_requires_substitute_approval_before_checkout(env,monkeypatch):
+    import io
+    from PIL import Image
+    from app import main
+
+    client,owner,customer,cid=env
+    transcript='Grocery list\n2 kg sella chawal\ndedh dozen anday\n1 paao cheeni\n1 pack Olpers'
+    monkeypatch.setattr(main,'ocr',lambda path,trace: transcript)
+    image=io.BytesIO()
+    Image.new('RGB',(40,40),'white').save(image,format='PNG')
+    path=f'/api/v1/chat/conversations/{cid}/messages'
+    response=client.post(path,headers=customer,data={'client_id':'photo-reported-case','kind':'image'},
+                         files={'file':('list.png',image.getvalue(),'image/png')})
+    assert response.status_code==200 and response.json()['status']=='done'
+    draft=client.get(path,headers=customer).json()['state']
+    assert draft['question']['kind']=='substitute'
+    assert draft['question']['sku']=='MILK-01' and draft['question']['alternative']=='MILK-02'
+    assert not draft.get('quote') and not client.get('/api/v1/orders',headers=customer).json()
+    with tx() as c:
+        assert one(c,"SELECT stock FROM products WHERE sku='MILK-02'")['stock']==24
+
+    _,draft=send(env,'yes')
+    assert draft['question']['kind']=='payment'
+    assert not client.get('/api/v1/orders',headers=customer).json()
+    _,draft=send(env,'cash')
+    assert draft['question']['kind']=='confirm' and draft['quote']['total']==138875
+    assert not client.get('/api/v1/orders',headers=customer).json()
+    send(env,'yes')
+    orders=client.get('/api/v1/orders',headers=customer).json()
+    assert len(orders)==1
+    assert {line['sku']:line['qty'] for line in orders[0]['lines']}=={
+        'RICE-02':2000,'EGG-01':18,'SUG-01':250,'MILK-02':1}
+    with tx() as c:
+        assert one(c,"SELECT stock FROM products WHERE sku='MILK-01'")['stock']==0
+        assert one(c,"SELECT stock FROM products WHERE sku='MILK-02'")['stock']==23
+
+def test_checkout_keeps_available_items_when_customer_declines_substitute(env):
+    client,_,customer,_=env
+    _,draft=send(env,'1 pack olpers, 1 kg sugar')
+    assert draft['question']['kind']=='substitute'
+    _,draft=send(env,'no')
+    assert draft['question']['kind']=='stock'
+    _,draft=send(env,'remove')
+    assert draft['question']['kind']=='payment'
+    _,draft=send(env,'cash')
+    assert draft['question']['kind']=='confirm'
+    send(env,'yes')
+    orders=client.get('/api/v1/orders',headers=customer).json()
+    assert len(orders)==1
+    assert [(line['sku'],line['qty']) for line in orders[0]['lines']]==[('SUG-01',1000)]
+    with tx() as c:
+        assert one(c,"SELECT stock FROM products WHERE sku='MILK-01'")['stock']==0
+        assert one(c,"SELECT stock FROM products WHERE sku='MILK-02'")['stock']==24
+
+
+def test_checkout_rejects_confirmation_after_stock_runs_out(env):
+    client,owner,customer,_=env
+    send(env,'1 kg sugar')
+    _,draft=send(env,'cash')
+    assert draft['question']['kind']=='confirm'
+    assert client.post('/api/v1/inventory/SUG-01/adjust',headers=owner,json={'delta':-120}).status_code==200
+    reply,draft=send(env,'yes')
+    assert 'out of stock' in reply and draft['question']['kind']=='stock'
+    assert not draft.get('quote') and not client.get('/api/v1/orders',headers=customer).json()
+    send(env,'remove')
+    assert not client.get('/api/v1/orders',headers=customer).json()
+    with tx() as c:
+        assert one(c,"SELECT stock FROM products WHERE sku='SUG-01'")['stock']==0
 
 def test_model_uses_existing_download(tmp_path,monkeypatch):
     import app.ai as ai

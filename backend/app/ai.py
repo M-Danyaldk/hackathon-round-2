@@ -5,7 +5,7 @@ from pathlib import Path
 import httpx
 from PIL import Image,ImageOps
 from pydantic import BaseModel,Field,ConfigDict,field_validator
-from .catalog import norm,normalize_quantity,aliases
+from .catalog import norm,normalize_quantity,aliases,catalog_matches
 from .db import ROOT
 class Item(BaseModel):
     model_config=ConfigDict(extra='forbid')
@@ -81,13 +81,14 @@ def local_parse(text,products):
         return Extraction(intent='modify_order',language=lang,changes=changes)
     if re.fullmatch(r'(?:same as last time|the usual|same order|wohi order|pichli baar wala order)',s):return Extraction(intent='create_order',language=lang,items=[Item(item='*',reference='last_order',source_text=text)],payment_intent=pay)
     s=re.sub(r'^(?:bhai|please|kindly|بھائی)\s*[, ]*','',s)
+    s=re.sub(r'^(?:i (?:want|would like|need) to )?(?:place|make) (?:a )?(?:new )?order for\s+', '', s)
+    s=re.sub(r'^grocery list\s*[:,]?\s+', '', s)
     s=re.sub(r'\s+(?:(?:bhej|send|de|day|دے|بھیج)\s*(?:dein|dena|do|kar dein|please|دیں)?|chahiye|چاہیے)(?:\s+please)?$','',s)
     s=re.sub(r'\s+(?:on credit|on cash|udhaar mein|udhar mein|cash par|ادھار پر|credit|cash|udhaar|udhar)$','',s)
     s=re.sub(r'\s+(?:bhej|send)\s*(?:dein|dena|do|please)?$','',s)
     parts=re.split(r'\s*(?:,|\band\b|\baur\b|اور|\n)\s*',s);items=[]
-    from rapidfuzz.fuzz import ratio
-    known={a for p in products for a in aliases(p)}
-    def known_item(t): return t in known or max((ratio(t,a) for a in known),default=0)>=80
+    def known_item(t):
+        return bool(catalog_matches(t,products,min_score=80))
     for part in parts:
         if not part:continue
         ref=re.fullmatch(r'(?:aur )?(?:wohi|same|pichli baar wala|pichli baar wali|پچھلی بار والا)\s+(.+?)(?:\s+jo pichli baar liya tha|\s+as last time)?',part)
@@ -98,7 +99,7 @@ def local_parse(text,products):
             if m2 and known_item(m2[1]):items.append(Item(item=m2[1],quantity=250,unit='g',source_text=part));continue
             return None
         q,u=normalize_quantity(decimal_word(m[1]),m[2]);it=m[3].strip()
-        if not known_item(it):return None
+        if not known_item(it) and not (u and (not products or re.fullmatch(r'[a-z]+-\d+',it))):return None
         items.append(Item(item=it,quantity=q,unit=u,source_text=part))
     return Extraction(intent='create_order',language=lang,items=items,payment_intent=pay) if items else None
 

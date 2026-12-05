@@ -1,5 +1,6 @@
 import csv,io,re,json,unicodedata
 from decimal import Decimal
+from rapidfuzz.fuzz import ratio
 from .db import *
 UNITS={'kg':('g',1000),'g':('g',1),'dozen':('piece',12),'piece':('piece',1),'pack':('pack',1),'l':('ml',1000),'ml':('ml',1)}
 UNIT_ALIASES={'kilo':'kg','kilos':'kg','kilogram':'kg','kilograms':'kg','کلو':'kg','گرام':'g','gram':'g','grams':'g','darjan':'dozen','درجن':'dozen','dozens':'dozen','pcs':'piece','pieces':'piece','egg':'piece','packs':'pack','packet':'pack','packets':'pack','liter':'l','litre':'l','liters':'l','litres':'l','لیٹر':'l','پیک':'pack'}
@@ -23,6 +24,41 @@ def pick(r,*names,default=None):
         if n in r and r[n] not in ('',None): return r[n]
     return default
 def aliases(p): return loads(p['aliases'],[])
+
+def catalog_matches(name,products,brand=None,min_score=78):
+    label=norm(name)
+    brand=norm(brand)
+    if not label:
+        return []
+    eligible=[p for p in products if not brand or brand in norm(p['name']) or brand==norm(p['brand'])]
+    exact_skus=[(100,p) for p in eligible if label==norm(p['sku'])]
+    if exact_skus:
+        return exact_skus
+    # Accept labels shown in the app, such as "Sella Rice (RICE-02)".
+    sku_label=re.fullmatch(r'(.*?)\s*\(([^()]+)\)',label)
+    if sku_label:
+        product_name,sku=sku_label.groups()
+        labelled=[p for p in eligible if norm(p['sku'])==norm(sku)]
+        if labelled:
+            return catalog_matches(product_name or sku,labelled,brand,100)
+    words=set(re.findall(r'\w+',label))
+    found=[]
+    for p in eligible:
+        terms=aliases(p)
+        if label in terms:
+            score=100
+        elif len(words)>1 and words<=set(re.findall(r'\w+',' '.join(terms))):
+            # A composite alias can identify a variety and category together.
+            score=100
+        else:
+            score=max((ratio(label,alias) for alias in terms),default=0)
+        if score>=min_score:
+            found.append((score,p))
+    if not found:
+        return []
+    best=max(score for score,_ in found)
+    return [(score,p) for score,p in found if score>=best-5]
+
 def product_record(r,old=None):
     previous=old or {}
     sku=str(pick(r,'sku','SKU',default='')).strip()

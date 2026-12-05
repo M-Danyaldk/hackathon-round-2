@@ -2,12 +2,13 @@ from datetime import timedelta,date
 from zoneinfo import ZoneInfo
 from collections import Counter
 from decimal import Decimal,ROUND_HALF_UP
-from rapidfuzz.fuzz import ratio
 from .db import *
 from .catalog import *
-from .ai import Extraction,Item,Change,Trace,language,clean_text,decimal_word,NUMBER,UNIT
+from .ai import Extraction,Item,Change,Trace,language,clean_text,decimal_word,local_parse,NUMBER,UNIT
 YES={'yes','y','ji','jee','haan','han','confirm','ok','okay','yes please','ji haan','ji confirm hai','ji wohi','ji wohi chahiye','ji haan','جی','ہاں','ٹھیک ہے','منظور'}
 NO={'no','nahi','nahin','reject','نہیں'}
+DUPLICATE_WINDOW_SECONDS=120
+NON_BLOCKING_REVIEWS={'COMPLAINT','PRICE_DISPUTE','OUT_OF_SCOPE','SECURITY_VIOLATION'}
 def yes(s):return clean_text(s) in YES
 def no(s):return clean_text(s) in NO
 def pk(n):return f'Rs {Decimal(n)/100:,.2f}'.removesuffix('.00')
@@ -30,15 +31,38 @@ def history(c,cid):
 def context(c,cid):
     s=state(c,cid);o=latest_order(c,cid);return {'pending':s.get('question'),'current_order':{'id':o['id'],'version':o['version'],'lines':o['lines']} if o else None,'recent_items':[{k:h[k] for k in ('sku','qty','unit','category')} for h in history(c,cid)[:8]]}
 def candidates(c,cid,item,products):
-    t=norm(item.item); b=norm(item.brand);hist=history(c,cid);pref={r['category']:r['sku'] for r in rows(c,'SELECT * FROM preferences WHERE customer_id=?',(cid,))};rec={h['sku']:i for i,h in reversed(list(enumerate(hist)))}
-    found=[]
-    for p in products:
-        aa=aliases(p);score=100 if t in aa else max((ratio(t,a) for a in aa),default=0)
-        if b and b not in norm(p['name']) and b!=norm(p['brand']):continue
-        if score>=78:found.append((score,p))
-    if not found:return []
-    best=max(x[0] for x in found); found=[(score,p) for score,p in found if score>=best-5]
+    found=catalog_matches(item.item,products,item.brand)
+    if len(found)<2:
+        return [p for _,p in found]
+    hist=history(c,cid);pref={r['category']:r['sku'] for r in rows(c,'SELECT * FROM preferences WHERE customer_id=?',(cid,))};rec={h['sku']:i for i,h in reversed(list(enumerate(hist)))}
     return [p for _,p in sorted(found,key=lambda x:(x[0],pref.get(x[1]['category'])==x[1]['sku'],-rec.get(x[1]['sku'],9999)),reverse=True)]
+
+def is_pending_duplicate(c,cid,draft,text,extraction):
+    question=draft.get('question')
+    now=time.time()
+    if not question or question['expires']<=now or now-draft.get('started_at',0)>DUPLICATE_WINDOW_SECONDS:
+        return False
+    if extraction.payment_intent and extraction.payment_intent!=draft.get('payment'):
+        return False
+    if draft.get('original_input')==norm(text):
+        return True
+    if draft.get('todo') or not draft.get('lines'):
+        return False
+    products=rows(c,'SELECT * FROM products WHERE active=1')
+    basket=Counter()
+    for item in extraction.items:
+        if item.reference or item.quantity is None or item.unit is None:
+            return False
+        matches=candidates(c,cid,item,products)
+        if len(matches)!=1:
+            return False
+        match=matches[0]
+        try:
+            basket[match['sku']]+=qtybase(item.quantity,item.unit,match)
+        except (ValueError,AssertionError,ArithmeticError):
+            return False
+    return dict(basket)=={line['sku']:line['qty'] for line in draft['lines']}
+
 def product(c,sku):
     p=one(c,'SELECT * FROM products WHERE sku=? AND active=1',(sku,));
     if not p:raise ValueError('Product is not in the current catalog')
@@ -54,12 +78,38 @@ def say(c,cid,s,text,question=None):
 def ask(c,cid,s,text,kind,**kw):return say(c,cid,s,text,{'kind':kind,**kw})
 def tr(s,en,roman,ur):return {'roman':roman,'ur':ur}.get(s.get('language'),en)
 def flag(trace,code):trace.flag(code)
+
+def catalog_unavailable(c,cid,draft,trace):
+    flag(trace,'CATALOG_EMPTY')
+    draft.pop('quote',None)
+    reply=tr(draft,
+        'The shop has not added its catalog yet, so I cannot check availability or place your order. Please resend the list when the owner has added the products.',
+        'Shop ka catalog abhi tayyar nahi hai, is liye stock check ya order confirm nahi ho sakta. Owner products add karein to list dobara bhej dein.',
+        'دکان کا کیٹلاگ ابھی دستیاب نہیں۔ مالک مصنوعات شامل کر دیں تو فہرست دوبارہ بھیج دیں۔')
+    return say(c,cid,draft,reply)
+
+def new_draft(extraction,text):
+    return {'language':extraction.language,'todo':[item.model_dump(mode='json') for item in extraction.items],
+            'lines':[],'payment':extraction.payment_intent,'original_input':norm(text),'started_at':time.time()}
+
 def review(c,cid,s,code,text,trace,order=None,extra=None):
     flag(trace,code);did=ticket(c,cid,code,{'message':text,'draft':s,**(extra or {})},order)
-    if code not in ('COMPLAINT','PRICE_DISPUTE','OUT_OF_SCOPE','SECURITY_VIOLATION'):s['waiting_decision']=did
-    return say(c,cid,s,tr(s,'I have sent this request to the shop owner for review. Nothing has been changed.','Yeh request owner ko review ke liye bhej di hai. Abhi koi tabdeeli nahi hui.','درخواست مالک کو بھیج دی گئی ہے۔ ابھی کوئی تبدیلی نہیں ہوئی۔'))
+    reply=tr(s,'I have sent this request to the shop owner for review. Nothing has been changed.','Yeh request owner ko review ke liye bhej di hai. Abhi koi tabdeeli nahi hui.','درخواست مالک کو بھیج دی گئی ہے۔ ابھی کوئی تبدیلی نہیں ہوئی۔')
+    if code in NON_BLOCKING_REVIEWS:
+        question=s.get('question')
+        if question and question['expires']>time.time():
+            reminder=tr(s,'To continue your order:','Order jari rakhne ke liye:','آرڈر جاری رکھنے کے لیے:')
+            reply+=f'\n\n{reminder} {question["text"]}'
+        set_state(c,cid,s)
+        bot(c,cid,reply)
+        return reply
+    s['waiting_decision']=did
+    return say(c,cid,s,reply)
 def resolve_draft(c,cid,s,trace):
-    products=rows(c,'SELECT * FROM products WHERE active=1');cust=one(c,'SELECT * FROM customers WHERE id=?',(cid,));old=get_order(c,s['order_id']) if s.get('order_id') else None
+    products=rows(c,'SELECT * FROM products WHERE active=1')
+    if not products:
+        return catalog_unavailable(c,cid,s,trace)
+    cust=one(c,'SELECT * FROM customers WHERE id=?',(cid,));old=get_order(c,s['order_id']) if s.get('order_id') else None
     if old and old['version']!=s['expected_version']:return say(c,cid,{},'The order changed. Please send the edit again.')
     if old and old['status'] not in ('confirmed','packed'):return say(c,cid,{},'This order can no longer be edited here.')
     # Work items are kept separately from resolved lines, so a clarification never loses other items.
@@ -73,7 +123,8 @@ def resolve_draft(c,cid,s,trace):
             proposed=[{'sku':x['sku'],'qty':x['qty']} for x in hh];desc=', '.join(f"{display(x['qty'],product(c,x['sku']))} {product(c,x['sku'])['unit']} {x['name']}" for x in hh)
             return ask(c,cid,s,tr(s,f'Last time: {desc}. Same again?',f'Pichli baar: {desc}. Wohi chahiye?',f'پچھلی بار: {desc}۔ یہی چاہیے؟'),'history',lines=proposed)
         if not cs:
-            flag(trace,'AMBIGUOUS_PRODUCT');return ask(c,cid,s,f'Which catalog product did you mean by "{i.item}"? Please type its name or SKU and quantity.','replace_item')
+            flag(trace,'AMBIGUOUS_PRODUCT')
+            return ask(c,cid,s,f'I could not find "{i.item}" in the shop catalog. Please enter a catalog name or SKU with quantity, or reply remove to continue without it.','replace_item')
         if i.quantity is None:
             return ask(c,cid,s,f'What quantity of {i.item} do you need?','replace_quantity')
         p=cs[0]
@@ -92,7 +143,7 @@ def resolve_draft(c,cid,s,trace):
     s['lines']=[{'sku':sku,'qty':q} for sku,q in merged.items() if q>0]
     if not s['lines']:return say(c,cid,{},'No products remain. Ask the owner if you want to cancel an existing order.')
     if not old and s.get('duplicate_override')!=dict(merged):
-        cutoff=(datetime.now(timezone.utc)-timedelta(seconds=120)).isoformat()
+        cutoff=(datetime.now(timezone.utc)-timedelta(seconds=DUPLICATE_WINDOW_SECONDS)).isoformat()
         for o in rows(c,"SELECT id FROM orders WHERE customer_id=? AND created_at>=? AND status!='cancelled'",(cid,cutoff)):
             other=get_order(c,o['id'])
             if {l['sku']:l['qty'] for l in other['lines']}==dict(merged):
@@ -108,6 +159,8 @@ def resolve_draft(c,cid,s,trace):
             if alts:
                 a=sorted(alts,key=lambda a:line_price(a,q)['total'])[0];diff=line_price(a,q)['total']-line_price(p,q)['total'];delta=f'{pk(abs(diff))} '+('cheaper' if diff<0 else 'more expensive') if diff else 'same price'
                 return ask(c,cid,s,f'{p["name"]} is unavailable in the requested quantity. {a["name"]} is available for {pk(line_price(a,q)["total"])} ({delta}). Accept this alternative?', 'substitute',sku=p['sku'],alternative=a['sku'],qty=q)
+            if avail==0:
+                return ask(c,cid,s,f'{p["name"]} is out of stock with no available substitute. Reply remove to leave it out of the order.','stock',sku=p['sku'])
             return ask(c,cid,s,f'Only {display(avail,p)} {p["unit"]} {p["name"]} available. Enter a smaller quantity and unit, or reply remove.','stock',sku=p['sku'])
     if not s.get('payment'):return ask(c,cid,s,tr(s,'How will you pay: cash or credit?','Payment cash ya udhaar?','ادائیگی نقد یا ادھار؟'),'payment')
     # Keep prior snapshot pricing for unaffected lines; reprice changed lines at current rates.
@@ -127,7 +180,11 @@ def commit(c,cid,s,trace):
     if old and (old['version']!=s.get('expected_version') or old['status'] not in ('confirmed','packed') or (old['status']=='packed' and not s.get('packed_approval'))):return say(c,cid,{},'Order status changed; please request owner review again.')
     prev={l['sku']:l for l in old['lines']} if old else {};new={l['sku']:l for l in q['lines']}
     for sku in set(prev)|set(new):
-        p=product(c,sku);delta=new.get(sku,{}).get('qty',0)-prev.get(sku,{}).get('qty',0)
+        p=one(c,'SELECT * FROM products WHERE sku=? AND active=1',(sku,))
+        if not p:
+            flag(trace,'CATALOG_CHANGED')
+            return say(c,cid,{},'The catalog changed during checkout. Please resend your list for a fresh stock check.')
+        delta=new.get(sku,{}).get('qty',0)-prev.get(sku,{}).get('qty',0)
         if delta>p['stock'] or (sku in new and (sku not in prev or delta!=0) and line_price(p,new[sku]['qty'])!=new[sku]):
             s.pop('quote',None);return resolve_draft(c,cid,s,trace)
     cust=one(c,'SELECT * FROM customers WHERE id=?',(cid,));charge=(q['total'] if q['payment']=='credit' else 0)-(old['total'] if old and old['payment']=='credit' else 0)
@@ -144,6 +201,15 @@ def commit(c,cid,s,trace):
     if charge:c.execute('INSERT INTO ledger VALUES(?,?,?,?,?,?,?)',(uid(),cid,oid,ver,charge,'adjustment' if old else 'order',stamp))
     c.execute('INSERT INTO sales VALUES(?,?,?,?,?)',(uid(),oid,ver,q['total']-(old['total'] if old else 0),stamp));audit(c,cid,'commit_order',oid,{'version':ver,'total':q['total']})
     trace.add('atomic order commit',order_id=oid,version=ver,total_paisa=q['total']);lang=s.get('language');return say(c,cid,{'language':lang,'last_order':oid},tr(s,f'Order {oid[:8]} confirmed, invoice V{ver}. Total {pk(q["total"])}. Outstanding credit {pk(balance(c,cid))}.',f'Order {oid[:8]} confirm hai, invoice V{ver}. Total {pk(q["total"])}. Udhaar {pk(balance(c,cid))}.',f'آرڈر {oid[:8]} منظور۔ کل {pk(q["total"])}۔'))
+
+def parse_single_catalog_line(c,text):
+    products=rows(c,'SELECT * FROM products WHERE active=1')
+    parsed=local_parse(text,products)
+    if not parsed or parsed.intent!='create_order' or len(parsed.items)!=1:
+        return None
+    item=parsed.items[0]
+    return item if item.quantity is not None and not item.reference else None
+
 def handle_answer(c,cid,s,text,trace):
     question=s.get('question');kind=question['kind'];t=clean_text(text)
     if question['expires']<time.time():return say(c,cid,{},'That question expired. Please send the order again.')
@@ -164,8 +230,17 @@ def handle_answer(c,cid,s,text,trace):
         if t.isdigit() and 1<=int(t)<=len(opts):p=opts[int(t)-1]
         elif yes(t):return None
         else:p=next((x for x in opts if t in (norm(x['sku']),norm(x['name']))),None)
-        if not p:return None
-        s['todo'][0]['item']=p['sku'];s['todo'][0]['brand']=None
+        if p:
+            s['todo'][0]['item']=p['sku'];s['todo'][0]['brand']=None
+        else:
+            corrected=parse_single_catalog_line(c,text)
+            if not corrected:
+                return None
+            products=rows(c,'SELECT * FROM products WHERE active=1')
+            matches=candidates(c,cid,corrected,products)
+            if len(matches)!=1 or not any(x['sku']==matches[0]['sku'] for x in opts):
+                return None
+            s['todo'][0]=corrected.model_copy(update={'item':matches[0]['sku'],'brand':None}).model_dump(mode='json')
     elif kind=='unit':
         item=s['todo'][0]
         quantity,entered_unit=normalize_quantity(item['quantity'],t)
@@ -192,10 +267,12 @@ def handle_answer(c,cid,s,text,trace):
         elif no(t):return say(c,cid,{},'Duplicate ignored. Your existing order is unchanged.')
         else:return None
     elif kind=='replace_item':
-        from .ai import local_parse
-        parsed=local_parse(text,rows(c,'SELECT * FROM products WHERE active=1'))
-        if not parsed or parsed.intent!='create_order' or len(parsed.items)!=1:return None
-        s['todo'][0]=parsed.items[0].model_dump(mode='json')
+        if t=='remove' or t=='remove it':
+            s['todo'].pop(0)
+        else:
+            corrected=parse_single_catalog_line(c,text)
+            if not corrected:return None
+            s['todo'][0]=corrected.model_dump(mode='json')
     else:return None
     s.pop('question',None);s.pop('quote',None);return resolve_draft(c,cid,s,trace)
 def edit_draft(c,cid,s,changes,trace,order=None,packed_approval=False):
@@ -222,6 +299,8 @@ def process(c,cid,text,e,trace):
     s=state(c,cid);s['language']=language(text) if not s.get('language') else s['language']
     if s.get('waiting_decision') and e and e.intent not in ('complaint','price_dispute','cancel_request'):
         return say(c,cid,s,'An owner decision is pending. Please wait for the owner or ask to cancel the request.')
+    if e and e.intent in ('create_order','modify_order') and not one(c,'SELECT 1 FROM products WHERE active=1 LIMIT 1'):
+        return catalog_unavailable(c,cid,new_draft(e,text) if e.intent=='create_order' else s,trace)
     if s.get('question'):
         answer=handle_answer(c,cid,s,text,trace)
         if answer is not None:return answer
@@ -239,8 +318,6 @@ def process(c,cid,text,e,trace):
     if e.unresolved_fields:return say(c,cid,s,'Some details are unclear. Please restate the exact items, quantities and units.')
     if e.intent=='modify_order':return edit_draft(c,cid,s,e.changes,trace)
     if e.intent=='create_order':
-        if s.get('question') and s.get('original_input')==norm(text) and time.time()-s.get('started_at',0)<=120:
-            trace.flag('DUPLICATE_ORDER');bot(c,cid,'Possible duplicate within two minutes. Your existing draft is unchanged. Please answer the pending question.');return s['question']['text']
         if not e.items:return say(c,cid,s,'Please provide a shopping list with quantities.')
         # Conflicting repeated mention: ask for the full corrected order rather than summing.
         seen={}
@@ -249,8 +326,12 @@ def process(c,cid,text,e,trace):
             if key in seen and (it.quantity,it.unit)!=(seen[key].quantity,seen[key].unit):
                 flag(trace,'UNIT_CONFLICT');return say(c,cid,{},f'Conflicting quantities for {it.item}. Please send the correct list with one quantity and unit per item.')
             seen[key]=it
-        s={'language':e.language,'todo':[it.model_dump(mode='json') for it in e.items],'lines':[],'payment':e.payment_intent,'original_input':norm(text),'started_at':time.time()}
-        return resolve_draft(c,cid,s,trace)
+        if is_pending_duplicate(c,cid,s,text,e):
+            trace.flag('DUPLICATE_ORDER')
+            reply='Possible duplicate within two minutes. Your existing draft is unchanged.\n\n'+s['question']['text']
+            bot(c,cid,reply)
+            return reply
+        return resolve_draft(c,cid,new_draft(e,text),trace)
     return say(c,cid,s,'Please provide your order details.')
 def resolve_decision(c,did,action,note,trace):
     d=one(c,'SELECT * FROM decisions WHERE id=?',(did,));assert d and d['status']=='pending','Decision no longer pending';cid=d['customer_id'];p=loads(d['payload'],{});s=p.get('draft',{});old=get_order(c,d['order_id']) if d['order_id'] else None
@@ -271,10 +352,10 @@ def resolve_decision(c,did,action,note,trace):
         changes=[Change.model_validate(x) for x in p.get('changes',[])];assert old and old['status']=='packed','Order no longer packed';result=edit_draft(c,cid,s,changes,trace,old,True)
     elif action=='approve' and d['code'] in ('CREDIT_NEW_CUSTOMER','CREDIT_LIMIT') and p.get('approval'):
         s['credit_approval']=p['approval'];s.pop('waiting_decision',None);result=resolve_draft(c,cid,s,trace)
-    elif action=='prepayment' and s.get('lines'):
+    elif action=='prepayment' and s.get('lines') and d['code'] not in NON_BLOCKING_REVIEWS:
         s['payment']='cash';s.pop('waiting_decision',None);result=resolve_draft(c,cid,s,trace)
     else:
         result='Owner declined this request.' if action=='reject' else 'Owner response: '+(note or 'Please provide the full item list and payment details.')
-        if d['code'] in ('COMPLAINT','PRICE_DISPUTE','OUT_OF_SCOPE','SECURITY_VIOLATION'):bot(c,cid,result)
+        if d['code'] in NON_BLOCKING_REVIEWS:bot(c,cid,result)
         else:say(c,cid,{},result)
     c.execute('UPDATE decisions SET status=?,note=?,resolved_at=? WHERE id=?',(action,note,now(),did));audit(c,'owner','decision_'+action,did,{'code':d['code'],'note':note});return result
