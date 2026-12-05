@@ -1,0 +1,16 @@
+Windows verification
+
+Backend: 25 tests passed, including order revisions, stock and credit,
+WhatsApp intake, invoice generation and exports.
+WhatsApp bridge: 5 Node.js tests passed. A local service smoke test replayed
+a queued delivery receipt after a simulated backend error.
+Frontend: the production build passed. Edge browser checks covered desktop
+sign-in and dashboard, mobile owner navigation, mobile customer checkout,
+authenticated invoice download, expired-session recovery, and a simulated
+WhatsApp pairing and batch.
+
+The existing Faster-Whisper model loaded from the workspace with Hugging Face
+offline mode enabled.
+
+Live WhatsApp delivery, Groq/NVIDIA calls, and accuracy on real mixed-language
+recordings and handwritten orders still require evaluation.

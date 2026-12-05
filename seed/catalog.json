@@ -1,0 +1,8 @@
+[
+{"sku":"RICE-01","item_name":"Super Kernel Basmati Rice","category":"rice","brand":"Super Kernel","aliases":["chawal","چاول","rice","basmati","super kernel","باسمتی"],"unit":"kg","price":320,"stock":45,"bulk_min_qty":10,"bulk_unit_price":300,"low_stock":5,"household_max":50},
+{"sku":"RICE-02","item_name":"Sella Rice","category":"rice","brand":"Sella","aliases":["chawal","چاول","rice","sella","سیلا"],"unit":"kg","price":270,"stock":30,"bulk_min_qty":10,"bulk_unit_price":255,"household_max":50},
+{"sku":"MILK-01","item_name":"Olper's Milk (1L Pack)","category":"milk","brand":"Olper's","aliases":["doodh","دودھ","milk","olpers","olper's","اولپرز"],"unit":"pack","price":290,"stock":0,"bulk_min_qty":12,"bulk_unit_price":280,"household_max":24},
+{"sku":"MILK-02","item_name":"Tarang Tea Whitener (1L)","category":"milk","brand":"Tarang","aliases":["doodh","دودھ","tarang","tea whitener","ترنگ"],"unit":"pack","price":270,"stock":24,"bulk_min_qty":12,"bulk_unit_price":260,"household_max":24},
+{"sku":"EGG-01","item_name":"Farm Fresh Eggs","category":"eggs","aliases":["anday","انڈے","eggs","egg","ande"],"unit":"dozen","price":360,"stock":15,"household_max":10},
+{"sku":"SUG-01","item_name":"White Refined Sugar","category":"sugar","aliases":["cheeni","chini","چینی","sugar"],"unit":"kg","price":155,"stock":120,"bulk_min_qty":25,"bulk_unit_price":148,"household_max":50}
+]
