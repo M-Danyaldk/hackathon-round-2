@@ -4,7 +4,7 @@ from collections import Counter
 from decimal import Decimal,ROUND_HALF_UP
 from .db import *
 from .catalog import *
-from .ai import Extraction,Item,Change,Trace,language,clean_text,decimal_word,local_parse,greeting_language,NUMBER,UNIT
+from .ai import Extraction,Item,Change,Trace,language,clean_text,decimal_word,local_parse,greeting_language,clarification_language,NUMBER,UNIT
 YES={'yes','y','ji','jee','haan','han','confirm','ok','okay','yes please','ji haan','ji confirm hai','ji wohi','ji wohi chahiye','ji haan','جی','ہاں','ٹھیک ہے','منظور'}
 NO={'no','nahi','nahin','reject','نہیں'}
 DUPLICATE_WINDOW_SECONDS=120
@@ -79,6 +79,20 @@ def ask(c,cid,s,text,kind,**kw):return say(c,cid,s,text,{'kind':kind,**kw})
 def tr(s,en,roman,ur):return {'roman':roman,'ur':ur}.get(s.get('language'),en)
 def flag(trace,code):trace.flag(code)
 
+def question_prompt(question):
+    return re.sub(r'^(?:Please answer:\s*)+', '', question['text'])
+
+def remind(c,cid,s,prefix):
+    question=s['question']
+    prompt=question_prompt(question)
+    if prompt!=question['text']:
+        # Repair reminders saved as questions by older versions.
+        question['text']=prompt
+        set_state(c,cid,s)
+    reply=f'{prefix} {prompt}'
+    bot(c,cid,reply)
+    return reply
+
 def catalog_unavailable(c,cid,draft,trace):
     flag(trace,'CATALOG_EMPTY')
     draft.pop('quote',None)
@@ -99,7 +113,7 @@ def review(c,cid,s,code,text,trace,order=None,extra=None):
         question=s.get('question')
         if question and question['expires']>time.time():
             reminder=tr(s,'To continue your order:','Order jari rakhne ke liye:','آرڈر جاری رکھنے کے لیے:')
-            reply+=f'\n\n{reminder} {question["text"]}'
+            reply+=f'\n\n{reminder} {question_prompt(question)}'
         set_state(c,cid,s)
         bot(c,cid,reply)
         return reply
@@ -211,7 +225,7 @@ def parse_single_catalog_line(c,text):
     return item if item.quantity is not None and not item.reference else None
 
 def handle_answer(c,cid,s,text,trace):
-    if greeting_language(text):
+    if greeting_language(text) or clarification_language(text):
         return None
     question=s.get('question');kind=question['kind'];t=clean_text(text)
     if question['expires']<time.time():return say(c,cid,{},'That question expired. Please send the order again.')
@@ -307,18 +321,35 @@ def process(c,cid,text,e,trace):
                  'وعلیکم السلام! اپنی خریداری کی فہرست مقدار کے ساتھ بھیجیں، یا تصویر یا وائس نوٹ بھیجیں۔')
         question=s.get('question')
         if question and question['expires']>time.time():
-            reply=tr(greeting,'Hi!', 'Wa alaikum assalam!', 'وعلیکم السلام!')+' '+question['text']
+            reply=tr(greeting,'Hi!', 'Wa alaikum assalam!', 'وعلیکم السلام!')+' '+question_prompt(question)
         bot(c,cid,reply)
         return reply
     if s.get('waiting_decision') and e and e.intent not in ('complaint','price_dispute','cancel_request'):
         return say(c,cid,s,'An owner decision is pending. Please wait for the owner or ask to cancel the request.')
     if e and e.intent in ('create_order','modify_order') and not one(c,'SELECT 1 FROM products WHERE active=1 LIMIT 1'):
         return catalog_unavailable(c,cid,new_draft(e,text) if e.intent=='create_order' else s,trace)
+    if e and e.intent=='clarification_request':
+        locale={'language':e.language}
+        if s.get('question') and not one(c,'SELECT 1 FROM products WHERE active=1 LIMIT 1'):
+            return catalog_unavailable(c,cid,s|locale,trace)
+        if s.get('question') and s['question']['expires']>time.time():
+            return remind(c,cid,s,tr(locale,'I understand. To continue your order:',
+                                    'Ji, aap ki baat samajh aa rahi hai. Order jari rakhne ke liye:',
+                                    'جی، آپ کی بات سمجھ آ رہی ہے۔ آرڈر جاری رکھنے کے لیے:'))
+        reply=tr(locale,'Please send the items and quantities you want to order.',
+                 'Apne order ki items aur quantities dobara bhej dein.',
+                 'براہ کرم مطلوبہ اشیا اور ان کی مقدار بھیج دیں۔')
+        if s.get('question'):
+            s.pop('quote',None)
+            return say(c,cid,s,reply)
+        bot(c,cid,reply)
+        return reply
     if s.get('question'):
         answer=handle_answer(c,cid,s,text,trace)
         if answer is not None:return answer
         # Explicit full edit or new order replaces pending quote only if not an ambiguous answer.
-        if e is None or e.intent not in ('create_order','modify_order','complaint','price_dispute','cancel_request'):return say(c,cid,s,'Please answer: '+s['question']['text'],{k:v for k,v in s['question'].items() if k not in ('id','expires','text')})
+        if e is None or e.intent not in ('create_order','modify_order','complaint','price_dispute','cancel_request'):
+            return remind(c,cid,s,'Please answer:')
     if e is None:return say(c,cid,s,'Please specify the product, quantity and unit.')
     if e.intent in ('complaint','price_dispute','general_question','unknown','credit_request'):
         code={'complaint':'COMPLAINT','price_dispute':'PRICE_DISPUTE','general_question':'OUT_OF_SCOPE','unknown':'SECURITY_VIOLATION' if e.unresolved_fields else 'OUT_OF_SCOPE','credit_request':'CREDIT_NEW_CUSTOMER'}[e.intent]

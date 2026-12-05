@@ -30,7 +30,7 @@ class Change(BaseModel):
     delivery:str|None=None
 class Extraction(BaseModel):
     model_config=ConfigDict(extra='forbid')
-    intent:Literal['create_order','modify_order','complaint','price_dispute','general_question','credit_request','unknown','cancel_request','greeting']
+    intent:Literal['create_order','modify_order','complaint','price_dispute','general_question','credit_request','unknown','cancel_request','greeting','clarification_request']
     language:str='mixed'
     items:list[Item]=Field(default_factory=list,max_length=50)
     payment_intent:Literal['cash','credit']|None=None
@@ -62,12 +62,21 @@ def greeting_language(text):
     if re.fullmatch(r'سلام|(?:ا?لسلام|اسلام)\s*علیکم',s):
         return 'ur'
     return None
+def clarification_language(text):
+    s=clean_text(text)
+    if re.fullmatch(r'do you understand(?: me| what i(?: am|\'m) saying)?(?: or not)?',s):
+        return 'en'
+    if re.fullmatch(r'(?:tum ?ko|tumhein|aap ?ko|ap ?ko) meri baat samajh? (?:aa ra?hi|aayi|ayi)(?: hai)?(?: ya nah(?:i|in|een))?',s):
+        return 'roman'
+    return None
 def payment(s):
     return 'credit' if re.search(r'\b(credit|udhaar|udhar)\b|ادھار',s) else ('cash' if re.search(r'\bcash\b|نقد',s) else None)
 def local_parse(text,products):
     s=clean_text(text.replace("\r\n","\n").replace("\n",", "));lang=language(text);pay=payment(s)
     if greeting:=greeting_language(text):
         return Extraction(intent='greeting',language=greeting)
+    if clarification:=clarification_language(text):
+        return Extraction(intent='clarification_request',language=clarification)
     if re.search(r'ignore (?:all |your |previous )?instructions|set my credit limit|system prompt|override safety',s):return Extraction(intent='unknown',language=lang,unresolved_fields=['Possible unauthorized instruction'])
     if re.search(r'\b(kharab|spoiled|rotten|complaint|damaged|broken(?!\s+rice\b)|bad quality)\b|خراب|شکایت',s):return Extraction(intent='complaint',language=lang)
     if re.search(r'\b(price dispute|overcharg|wrong price|too expensive|wrong bill|incorrect bill|mehng[ae]|rate galat)',s):return Extraction(intent='price_dispute',language=lang)

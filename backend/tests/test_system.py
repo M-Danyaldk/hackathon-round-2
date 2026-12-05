@@ -7,7 +7,7 @@ os.environ['OWNER_PASSWORD']='test-password-long'
 os.environ['DEMO_MODE']='true'
 os.environ['GROQ_API_KEY']='';os.environ['NVIDIA_API_KEY']=''
 from app.main import app
-from app.db import tx,ROOT,balance,one,rows,init
+from app.db import tx,ROOT,balance,one,rows,init,set_state
 from app.catalog import apply_rows,product_record,qtybase
 from app.engine import line_price
 from app.ai import local_parse
@@ -279,6 +279,67 @@ def test_greeting_preserves_pending_quote(env):
     assert after['question']['text'] in reply
     reply,_=send(env,'yes')
     assert 'confirmed' in reply.lower()
+
+
+def test_repeated_reminders_keep_the_original_checkout_question(env):
+    send(env,'1 kg sugar')
+    _,original=send(env,'cash')
+    for _ in range(2):
+        reply,current=send(env,'Where is the shop?')
+        assert reply=='Please answer: '+original['question']['text']
+        assert current==original
+    reply,_=send(env,'yes')
+    assert 'confirmed' in reply.lower()
+
+
+def test_roman_urdu_clarification_repairs_old_repeated_reminder(env):
+    client,owner,customer,cid=env
+    _,draft=send(env,'2 kg chawal, 1 kg sugar')
+    assert draft['question']['kind']=='product'
+    original_question=draft['question'].copy()
+    draft['question']['text']='Please answer: Please answer: '+original_question['text']
+    with tx(True) as c:
+        set_state(c,cid,draft)
+
+    for _ in range(2):
+        reply,current=send(env,'tum ko meri baat samaj aa rhi hai ya nahi?')
+        assert reply.startswith('Ji, aap ki baat samajh aa rahi hai.')
+        assert reply.endswith(original_question['text'])
+        assert 'Please answer:' not in reply
+        assert current['question']==original_question
+    assert not client.get('/api/v1/decisions',headers=owner).json()
+    assert not client.get('/api/v1/orders',headers=customer).json()
+    _,current=send(env,'2 kg RICE-02')
+    assert {line['sku']:line['qty'] for line in current['lines']}=={'RICE-02':2000,'SUG-01':1000}
+
+
+def test_clarification_explains_empty_catalog_instead_of_repeating_old_product_question(env):
+    client,owner,customer,cid=env
+    _,draft=send(env,'2 kg chawal')
+    draft['question']['text']='Please answer: Please answer: Which catalog product did you mean by "Sella Rice"?'
+    with tx(True) as c:
+        set_state(c,cid,draft)
+        c.execute('UPDATE products SET active=0')
+
+    reply,current=send(env,'tum ko meri baat samaj aa rhi hai ya nahi?')
+    assert 'catalog abhi tayyar nahi hai' in reply
+    assert not current.get('question') and not current.get('quote')
+    assert not client.get('/api/v1/decisions',headers=owner).json()
+    assert not client.get('/api/v1/orders',headers=customer).json()
+
+
+def test_clarification_after_expiry_lets_customer_resend_order(env):
+    _,_,_,cid=env
+    send(env,'1 kg sugar')
+    _,draft=send(env,'cash')
+    draft['question']['expires']=0
+    with tx(True) as c:
+        set_state(c,cid,draft)
+    reply,current=send(env,'Do you understand me?')
+    assert 'send the items and quantities' in reply
+    assert not current.get('question') and not current.get('quote')
+    _,current=send(env,'2 kg sugar')
+    assert current['question']['kind']=='payment'
 
 
 def test_broken_rice_is_a_product(env):
