@@ -30,7 +30,7 @@ class Change(BaseModel):
     delivery:str|None=None
 class Extraction(BaseModel):
     model_config=ConfigDict(extra='forbid')
-    intent:Literal['create_order','modify_order','complaint','price_dispute','general_question','credit_request','unknown','cancel_request']
+    intent:Literal['create_order','modify_order','complaint','price_dispute','general_question','credit_request','unknown','cancel_request','greeting']
     language:str='mixed'
     items:list[Item]=Field(default_factory=list,max_length=50)
     payment_intent:Literal['cash','credit']|None=None
@@ -53,14 +53,25 @@ def language(s):
     return 'en'
 def clean_text(s):
     s=norm(s).replace('،',',');s=re.sub(r'[.!؟?]+$','',s);return s.strip()
+def greeting_language(text):
+    s=clean_text(text)
+    if re.fullmatch(r'hi|hello|hey|good (?:morning|afternoon|evening)',s):
+        return 'en'
+    if re.fullmatch(r'sal(?:a|aa)m|ass?al(?:a|aa)mu?\s*(?:o\s+)?al(?:ai|ei|ay)kum|as-salamu alaykum',s):
+        return 'roman'
+    if re.fullmatch(r'سلام|(?:ا?لسلام|اسلام)\s*علیکم',s):
+        return 'ur'
+    return None
 def payment(s):
     return 'credit' if re.search(r'\b(credit|udhaar|udhar)\b|ادھار',s) else ('cash' if re.search(r'\bcash\b|نقد',s) else None)
 def local_parse(text,products):
     s=clean_text(text.replace("\r\n","\n").replace("\n",", "));lang=language(text);pay=payment(s)
+    if greeting:=greeting_language(text):
+        return Extraction(intent='greeting',language=greeting)
     if re.search(r'ignore (?:all |your |previous )?instructions|set my credit limit|system prompt|override safety',s):return Extraction(intent='unknown',language=lang,unresolved_fields=['Possible unauthorized instruction'])
     if re.search(r'\b(kharab|spoiled|rotten|complaint|damaged|broken(?!\s+rice\b)|bad quality)\b|خراب|شکایت',s):return Extraction(intent='complaint',language=lang)
     if re.search(r'\b(price dispute|overcharg|wrong price|too expensive|wrong bill|incorrect bill|mehng[ae]|rate galat)',s):return Extraction(intent='price_dispute',language=lang)
-    if re.match(r'^(?:what (?:time|are)|when (?:do|does|is)|where (?:is|are)|how are|shop kab|dukan kab|hello$|salam$|assalamualaikum$)',s):return Extraction(intent='general_question',language=lang)
+    if re.match(r'^(?:what (?:time|are)|when (?:do|does|is)|where (?:is|are)|how are|shop kab|dukan kab)',s):return Extraction(intent='general_question',language=lang)
     if re.fullmatch(r'(?:cancel|cancel order|order cancel kar dein|cancel my order)',s):return Extraction(intent='cancel_request',language=lang)
     if re.search(r'\b(?:nahi|nahin|not|except|instead of|without|maybe|or)\b|نہیں|یا',s) and not re.match(r'(make|change|remove|deliver)\b',s):return None
     if re.search(r'\b(?:rs\.?|pkr)\s*[\d,]+',s) and pay=='credit':return Extraction(intent='credit_request',language=lang,payment_intent='credit',unresolved_fields=[text])

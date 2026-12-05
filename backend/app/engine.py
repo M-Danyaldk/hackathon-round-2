@@ -4,7 +4,7 @@ from collections import Counter
 from decimal import Decimal,ROUND_HALF_UP
 from .db import *
 from .catalog import *
-from .ai import Extraction,Item,Change,Trace,language,clean_text,decimal_word,local_parse,NUMBER,UNIT
+from .ai import Extraction,Item,Change,Trace,language,clean_text,decimal_word,local_parse,greeting_language,NUMBER,UNIT
 YES={'yes','y','ji','jee','haan','han','confirm','ok','okay','yes please','ji haan','ji confirm hai','ji wohi','ji wohi chahiye','ji haan','جی','ہاں','ٹھیک ہے','منظور'}
 NO={'no','nahi','nahin','reject','نہیں'}
 DUPLICATE_WINDOW_SECONDS=120
@@ -211,6 +211,8 @@ def parse_single_catalog_line(c,text):
     return item if item.quantity is not None and not item.reference else None
 
 def handle_answer(c,cid,s,text,trace):
+    if greeting_language(text):
+        return None
     question=s.get('question');kind=question['kind'];t=clean_text(text)
     if question['expires']<time.time():return say(c,cid,{},'That question expired. Please send the order again.')
     if kind=='confirm':
@@ -297,6 +299,17 @@ def edit_draft(c,cid,s,changes,trace,order=None,packed_approval=False):
     return resolve_draft(c,cid,s,trace)
 def process(c,cid,text,e,trace):
     s=state(c,cid);s['language']=language(text) if not s.get('language') else s['language']
+    if e and e.intent=='greeting':
+        greeting={'language':e.language}
+        reply=tr(greeting,
+                 'Hi! Send your shopping list with quantities, or upload a photo or voice note.',
+                 'Wa alaikum assalam! Apni list quantity ke saath bhej dein, ya photo ya voice note send karein.',
+                 'وعلیکم السلام! اپنی خریداری کی فہرست مقدار کے ساتھ بھیجیں، یا تصویر یا وائس نوٹ بھیجیں۔')
+        question=s.get('question')
+        if question and question['expires']>time.time():
+            reply=tr(greeting,'Hi!', 'Wa alaikum assalam!', 'وعلیکم السلام!')+' '+question['text']
+        bot(c,cid,reply)
+        return reply
     if s.get('waiting_decision') and e and e.intent not in ('complaint','price_dispute','cancel_request'):
         return say(c,cid,s,'An owner decision is pending. Please wait for the owner or ask to cancel the request.')
     if e and e.intent in ('create_order','modify_order') and not one(c,'SELECT 1 FROM products WHERE active=1 LIMIT 1'):

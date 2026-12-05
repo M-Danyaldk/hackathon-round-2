@@ -254,6 +254,33 @@ def test_non_order_review_preserves_pending_checkout(env,text,code):
     with tx() as c:
         assert one(c,"SELECT stock FROM products WHERE sku='SUG-01'")['stock']==119000
 
+@pytest.mark.parametrize(('text','welcome'),[
+    ('hi','Hi!'),
+    ('Hello!','Hi!'),
+    ('Assalam o alaikum','Wa alaikum assalam!'),
+    ('السلام علیکم','وعلیکم السلام!'),
+])
+def test_customer_greetings_reply_without_review_or_cloud_request(env,text,welcome):
+    client,owner,customer,_=env
+    reply,draft=send(env,text)
+    assert reply.startswith(welcome)
+    assert not draft and not client.get('/api/v1/decisions',headers=owner).json()
+    assert not client.get('/api/v1/orders',headers=customer).json()
+    trace=client.get('/api/v1/traces',headers=owner).json()[0]
+    assert trace['extraction']['intent']=='greeting'
+    assert sum(step.get('api_calls',0) for step in trace['steps'])==0
+
+
+def test_greeting_preserves_pending_quote(env):
+    send(env,'1 kg sugar')
+    _,before=send(env,'cash')
+    reply,after=send(env,'hi')
+    assert after==before
+    assert after['question']['text'] in reply
+    reply,_=send(env,'yes')
+    assert 'confirmed' in reply.lower()
+
+
 def test_broken_rice_is_a_product(env):
     client,owner,_,_=env
     item={'sku':'BROKEN-RICE','name':'Broken Rice','unit':'kg','price':200,'stock':5}
